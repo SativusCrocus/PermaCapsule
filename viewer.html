@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>PermaCapsule Viewer</title>
+<style>
+  :root { --fg:#111; --mut:#666; --ok:#0a7c2f; --err:#b00020; --bg:#fafaf7; --card:#fff; --bd:#e5e3dc; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#eee; --mut:#aaa; --ok:#7ee8a0; --err:#ff8589; --bg:#0f0f10; --card:#17171a; --bd:#2a2a2f; }
+  }
+  html,body { margin:0; background:var(--bg); color:var(--fg);
+              font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; }
+  header { padding:28px 28px 10px; border-bottom:1px solid var(--bd); }
+  h1 { margin:0; font-size:20px; letter-spacing:-.3px; }
+  h1 small { color:var(--mut); font-weight:400; margin-left:8px; }
+  main { max-width:960px; margin:0 auto; padding:24px; }
+  .drop { border:2px dashed var(--bd); border-radius:12px; padding:48px; text-align:center;
+          color:var(--mut); transition:.15s; cursor:pointer; }
+  .drop.hover { border-color:var(--fg); color:var(--fg); }
+  .card { background:var(--card); border:1px solid var(--bd); border-radius:12px;
+          padding:18px 20px; margin-top:16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:baseline; }
+  .k { color:var(--mut); min-width:110px; }
+  .v { word-break:break-all; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px;
+          border:1px solid var(--bd); }
+  .ok { color:var(--ok); border-color:var(--ok); }
+  .err { color:var(--err); border-color:var(--err); }
+  pre { white-space:pre-wrap; word-break:break-word; background:transparent; margin:0; }
+  details { margin-top:12px; }
+  summary { cursor:pointer; color:var(--mut); }
+  .sections li { margin:4px 0; }
+  .hash { color:var(--mut); font-size:12px; }
+  button { background:transparent; border:1px solid var(--bd); color:var(--fg);
+           padding:6px 10px; border-radius:8px; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--fg); }
+</style>
+</head>
+<body>
+<header>
+  <h1>PermaCapsule Viewer <small>offline · verifies in-browser · zero servers</small></h1>
+</header>
+<main>
+  <div id="drop" class="drop">
+    Drop a <code>.cap</code> file here, or click to choose.
+    <input id="file" type="file" accept=".cap" hidden/>
+  </div>
+  <div id="out"></div>
+</main>
+<script>
+const MAGIC = new Uint8Array([67,65,80,83,85,76,69,0]); // "CAPSULE\0"
+const VERSION = 1;
+const te = new TextEncoder(), td = new TextDecoder();
+
+function eqBytes(a,b){ if(a.length!==b.length) return false; for(let i=0;i<a.length;i++) if(a[i]!==b[i]) return false; return true; }
+function hex(buf){ return Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,'0')).join(''); }
+async function sha256(bytes){ return hex(await crypto.subtle.digest('SHA-256', bytes)); }
+
+// canonical JSON: sorted keys, no whitespace — matches Python json.dumps(sort_keys=True, separators=(',',':'))
+function canon(v){
+  if (v===null || typeof v!=='object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '['+v.map(canon).join(',')+']';
+  const keys = Object.keys(v).sort();
+  return '{'+keys.map(k=>JSON.stringify(k)+':'+canon(v[k])).join(',')+'}';
+}
+
+function parseCap(buf){
+  const b = new Uint8Array(buf);
+  if (!eqBytes(b.slice(0,8), MAGIC)) throw new Error('bad magic — not a .cap file');
+  const dv = new DataView(buf);
+  const ver = dv.getUint16(8, true);
+  if (ver !== VERSION) throw new Error('unsupported version: '+ver);
+  const mlen = dv.getUint32(10, true);
+  const manifest = JSON.parse(td.decode(b.slice(14, 14+mlen)));
+  let off = 14 + mlen;
+  const sections = {};
+  while (off < b.length) {
+    const nl = dv.getUint16(off, true); off += 2;
+    const name = td.decode(b.slice(off, off+nl)); off += nl;
+    const dl = Number(dv.getBigUint64(off, true)); off += 8;
+    sections[name] = b.slice(off, off+dl); off += dl;
+  }
+  return { manifest, sections };
+}
+
+async function merkle(pairs){
+  if (!pairs.length) return 'sha256:' + '0'.repeat(64);
+  pairs = pairs.slice().sort((a,b)=> a[0]<b[0]?-1:a[0]>b[0]?1:0);
+  let leaves = [];
+  for (const [n,h] of pairs) leaves.push(new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(n+'\0'+h))));
+  while (leaves.length > 1) {
+    if (leaves.length % 2) leaves.push(leaves[leaves.length-1]);
+    const next = [];
+    for (let i=0; i<leaves.length; i+=2) {
+      const buf = new Uint8Array(leaves[i].length + leaves[i+1].length);
+      buf.set(leaves[i], 0); buf.set(leaves[i+1], leaves[i].length);
+      next.push(new Uint8Array(await crypto.subtle.digest('SHA-256', buf)));
+    }
+    leaves = next;
+  }
+  return 'sha256:' + hex(leaves[0]);
+}
+
+async function verify({manifest, sections}){
+  const checks = [];
+  for (const s of manifest.sections) {
+    if (!(s.name in sections)) throw new Error('missing section: '+s.name);
+    const h = 'sha256:' + await sha256(sections[s.name]);
+    if (h !== s.hash) throw new Error('section hash mismatch: '+s.name);
+    checks.push(['section '+s.name, true]);
+  }
+  const root = await merkle(manifest.sections.map(s=>[s.name, s.hash]));
+  if (root !== manifest.merkle_root) throw new Error('merkle root mismatch');
+  checks.push(['merkle root', true]);
+
+  // canonical unsigned manifest (drop signature + id, matches Python)
+  const unsigned = {}; for (const k of Object.keys(manifest)) if (k!=='signature' && k!=='id') unsigned[k]=manifest[k];
+  const msg = te.encode(canon(unsigned));
+  const pubHex = manifest.author_pub.split(':')[1];
+  const pubBytes = new Uint8Array(pubHex.match(/../g).map(h=>parseInt(h,16)));
+  const sigBytes = new Uint8Array(manifest.signature.split(':')[1].match(/../g).map(h=>parseInt(h,16)));
+  let key;
+  try { key = await crypto.subtle.importKey('raw', pubBytes, 'Ed25519', false, ['verify']); }
+  catch(e) { throw new Error('this browser lacks WebCrypto Ed25519 — try Chrome 113+ / Safari 17+ / Firefox 129+'); }
+  const sigOk = await crypto.subtle.verify('Ed25519', key, sigBytes, msg);
+  if (!sigOk) throw new Error('ed25519 signature invalid');
+  checks.push(['ed25519 signature', true]);
+
+  const idComputed = 'sha256:' + await sha256(new Uint8Array(msg));
+  if (idComputed !== manifest.id) throw new Error('id mismatch');
+  checks.push(['capsule id', true]);
+  return checks;
+}
+
+function render(parsed, verdict, err){
+  const m = parsed.manifest;
+  const textSections = Object.entries(parsed.sections)
+    .filter(([n])=>/\.(md|txt|json)$/.test(n));
+  const out = document.getElementById('out');
+  out.innerHTML = '';
+  const card = document.createElement('div'); card.className='card';
+  const pill = err
+    ? `<span class="pill err">invalid — ${err.message}</span>`
+    : `<span class="pill ok">verified · ${verdict.length} checks passed</span>`;
+  card.innerHTML = `
+    <div class="row"><strong>${escapeHtml(m.title||'(untitled)')}</strong> ${pill}</div>
+    <div class="row"><span class="k">id</span><span class="v hash">${m.id||'—'}</span></div>
+    <div class="row"><span class="k">author</span><span class="v hash">${m.author_pub||'—'}</span></div>
+    <div class="row"><span class="k">created</span><span class="v">${m.created||'—'}</span></div>
+    <div class="row"><span class="k">lindy_depth</span><span class="v">${m.lindy_depth ?? 0}</span></div>
+    <div class="row"><span class="k">parents</span><span class="v">${(m.parents||[]).length ? (m.parents.map(p=>`<div class="hash">${p}</div>`).join('')) : '<em>genesis</em>'}</span></div>
+    <div class="row"><span class="k">tags</span><span class="v">${(m.tags||[]).map(t=>`<span class="pill">${escapeHtml(t)}</span>`).join(' ') || '—'}</span></div>
+    <details open><summary>sections (${Object.keys(parsed.sections).length})</summary>
+      <ul class="sections">${(m.sections||[]).map(s=>`<li>📄 <strong>${escapeHtml(s.name)}</strong> · ${s.size}B <div class="hash">${s.hash}</div></li>`).join('')}</ul>
+    </details>
+    ${textSections.length ? textSections.map(([n,data])=>`
+      <details><summary>${escapeHtml(n)}</summary><pre>${escapeHtml(td.decode(data))}</pre></details>
+    `).join('') : ''}
+    <details><summary>raw manifest</summary><pre>${escapeHtml(JSON.stringify(m,null,2))}</pre></details>
+  `;
+  out.appendChild(card);
+}
+function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function handleFile(f){
+  try {
+    const buf = await f.arrayBuffer();
+    const parsed = parseCap(buf);
+    let verdict, err;
+    try { verdict = await verify(parsed); } catch(e){ err = e; }
+    render(parsed, verdict||[], err);
+  } catch(e) {
+    document.getElementById('out').innerHTML =
+      `<div class="card"><span class="pill err">parse failed — ${escapeHtml(e.message)}</span></div>`;
+  }
+}
+
+const drop = document.getElementById('drop');
+const input = document.getElementById('file');
+drop.addEventListener('click', ()=>input.click());
+input.addEventListener('change', e=> e.target.files[0] && handleFile(e.target.files[0]));
+['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev, e=>{e.preventDefault(); drop.classList.add('hover');}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev, e=>{e.preventDefault(); drop.classList.remove('hover');}));
+drop.addEventListener('drop', e=>{ const f = e.dataTransfer.files[0]; if (f) handleFile(f); });
+</script>
+</body>
+</html>

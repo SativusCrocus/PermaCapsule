@@ -1,0 +1,9 @@
+# generated capsules & working dirs
+*.cap
+First_Capsule/
+My_Notes/
+composed*/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
